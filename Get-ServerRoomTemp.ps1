@@ -250,7 +250,8 @@ try {
 "@
 
     $HtmlContent | Out-File -FilePath $HtmlPath -Encoding UTF8
-    Write-Host "[SUCCESS] Dashboard v30-Archive-Icons Published." -ForegroundColor Cyan
+    Write-Host "[SUCCESS] Dashboard Published." -ForegroundColor Cyan
 } finally {
     if ($mutex) { $mutex.ReleaseMutex(); $mutex.Dispose() }
 }
+
