@@ -3,299 +3,254 @@
     Just a way to abuse the ilo functionality and not buy a thermometer
     1. Collects iLO temps via curl and saves to a CSV file
     2. Generates Dashboard for easy data viewing (yes I would rather write HTML than import this into excel)
+    3. 1 year retention and archive, with full human readable csv download.
 #>
 
 param(
-    [string] $LogDir     = "C:\Logs",
-    [string] $CsvFile    = "ilo_ambient.csv",
-    [string] $HtmlFile   = "Dashboard.html",
-    [int]    $TimeoutSec  = 20,
-    [int]    $DaysHistory = 7
+    [string]  $LogDir         = "C:\Logs",
+    [string]  $ArchiveDir     = "C:\Logs\Archive",
+    [string]  $CsvFile        = "ilo_ambient.csv",
+    [string]  $HtmlFile       = "Dashboard.html",
+    [int]     $RetentionDays  = 365,
+    [switch]  $SkipCollection
 )
 
 $CsvPath  = Join-Path $LogDir $CsvFile
 $HtmlPath = Join-Path $LogDir $HtmlFile
 
-$mutexName = "Global\ILO_Master_Script"
-$mutex = New-Object System.Threading.Mutex($false, $mutexName)
-if (-not $mutex.WaitOne(0, $false)) { Write-Warning "Script running. Exiting."; return }
+Write-Host "`n[$(Get-Date -Format 'HH:mm:ss')] Initializing Monitor..." -ForegroundColor Cyan
+Write-Host "----------------------------------------------------------------------" -ForegroundColor Cyan
+
+$mutex = New-Object System.Threading.Mutex($false, "Global\ILO_Master_Script")
+if (-not $mutex.WaitOne(0, $false)) { 
+    Write-Host "[!] ABORT: Another instance is already running." -ForegroundColor Red; return 
+}
 
 try {
     # --- PART 1: DATA COLLECTION ---
-    Write-Host "--- STEP 1: Collecting Data ---" -ForegroundColor Cyan
-    
-    $CurlPath = "curl.exe"
-    try { if (Get-Command curl.exe -ErrorAction SilentlyContinue) { $CurlPath = (Get-Command curl.exe).Source } } catch {}
-    
-    $User = "REPLACEME"; $Pass = "REPLACEME"
-    $IloList = @(
-        @{ Host="10.x.x.1"; Label="REPLACEME" },
-        @{ Host="10.x.x.2"; Label="REPLACEME" },
-        @{ Host="10.x.x.3"; Label="REPLACEME" },
-        @{ Host="10.x.x.4"; Label="REPLACEME" }
-    )
-    $Timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    $StatusLogs = @()
+    if ($SkipCollection) {
+        Write-Host "[SKIP] Data collection bypassed via flag." -ForegroundColor Yellow
+    } else {
+        $IloList = @(
+            @{ Host="10.0.0.0"; Label="REPLACEME" },
+            @{ Host="10.0.0.0"; Label="REPLACEME" },
+            @{ Host="10.0.0.0"; Label="REPLACEME" },
+            @{ Host="10.0.0.0"; Label="REPLACEME" }
+        )
+        $Timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+        $NewRows = @()
+        $User = "REPLACEME"; $Pass = "REPLACEME" # yes... hardcoded creds... DPAPI was not working with me...
 
-    $Jobs = @()
-    foreach ($Server in $IloList) {
-        $Jobs += Start-Job -ArgumentList $Server, $User, $Pass, $CurlPath, $TimeoutSec, $Timestamp -ScriptBlock {
-            param($Server, $User, $Pass, $CurlPath, $Timeout, $Ts)
-            $BaseUri = "https://$($Server.Host)"; $ThermalData = $null
-            function Invoke-CurlJson {
-                param($Uri)
-                $credsArg = "${User}:${Pass}"
-                $args = @('-k','-L','--silent','--show-error','--connect-timeout','10','--max-time',$Timeout,'-H','Accept: application/json','-u',$credsArg,$Uri)
-                $out = & $CurlPath @args 2>&1
-                if ($LASTEXITCODE -ne 0) { throw "Curl Error" }
-                return $out | ConvertFrom-Json
-            }
-            try {
-                $Chassis = Invoke-CurlJson "$BaseUri/redfish/v1/Chassis/"
-                if ($Chassis.Members) {
-                    foreach ($m in $Chassis.Members) {
-                        $cid = $m.'@odata.id'.TrimEnd('/')
-                        foreach ($suf in @('/Thermal','/Thermal/')) {
-                            try { $t = Invoke-CurlJson "$BaseUri$cid$suf"; if ($t.Temperatures) { $ThermalData = $t; break } } catch {}
-                        }
-                        if ($ThermalData) { break }
+        Write-Host "[STEP 1] Polling iLO Cluster..." -ForegroundColor White
+        foreach ($Server in $IloList) {
+            Write-Host "  > Querying $($Server.Label)..." -NoNewline -ForegroundColor Gray
+            $json = & curl.exe -k -L --silent --connect-timeout 8 -u "${User}:${Pass}" "https://$($Server.Host)/redfish/v1/Chassis/1/Thermal"
+            
+            $StatusEntry = @{ Name=$Server.Label; Status="Offline"; Val="N/A" }
+            if ($json -and $json -notmatch "<html") {
+                try {
+                    $data = $json | ConvertFrom-Json
+                    $val = ($data.Temperatures | Where-Object { $_.Name -match 'Ambient' }).ReadingCelsius
+                    if ($val -is [array]) { $val = $val[0] }
+                    if ($val -as [double]) { 
+                        Write-Host " [ONLINE] $val°C" -ForegroundColor Green
+                        $NewRows += [PSCustomObject]@{ Timestamp=$Timestamp; Host=$Server.Label; Temperature_C=$val } 
+                        $StatusEntry.Status = "Online"; $StatusEntry.Val = "$val°C"
                     }
-                }
+                } catch { Write-Host " [PARSE ERROR]" -ForegroundColor Red }
+            } else { Write-Host " [TIMEOUT]" -ForegroundColor Red }
+            $StatusLogs += $StatusEntry
+        }
+        if ($NewRows) { $NewRows | Export-Csv $CsvPath -Append -NoTypeInformation -Force }
+    }
+
+    # --- PART 2:  WE GOT DATA!! YIPPIEE ---
+    Write-Host "[STEP 2] Analyzing Data..." -ForegroundColor White
+    $ProcessedData = @()
+    if (Test-Path $CsvPath) {
+        $DateFormat = "yyyy-MM-dd HH:mm:ss"
+        $RawImport = Import-Csv $CsvPath | ForEach-Object {
+            try {
+                $pDate = [DateTime]::ParseExact($_.Timestamp, $DateFormat, $null)
+                $temp  = $_.Temperature_C -as [double]
+                if ($null -ne $temp) { [PSCustomObject]@{ Timestamp=$pDate; Temperature_C=$temp; Host=$_.Host } }
             } catch {}
-            if (-not $ThermalData) {
-                foreach ($path in @("/redfish/v1/Chassis/1/Thermal","/redfish/v1/Chassis/System.Embedded.1/Thermal")) {
-                    try { $t = Invoke-CurlJson "$BaseUri$path"; if ($t.Temperatures) { $ThermalData = $t; break } } catch {}
-                }
-            }
-            if (-not $ThermalData) { return $null }
-            $Result = @()
-            $Sensors = $ThermalData.Temperatures | Where-Object { ([string]$_.Name -match 'Inlet') -and ([string]$_.Name -match 'Ambient') }
-            foreach ($S in $Sensors) {
-                $Result += [PSCustomObject]@{ Timestamp=$Ts; Host=$Server.Label; Sensor=$S.Name; Temperature_C=$S.ReadingCelsius }
-            }
-            return $Result
         }
-    }
-
-    $Jobs | Wait-Job -Timeout 45 | Out-Null
-    $NewRows = @()
-    foreach ($Job in $Jobs) { $Data = Receive-Job -Job $Job -ErrorAction SilentlyContinue; if ($Data) { $NewRows += $Data } }
-    $Jobs | Remove-Job -Force
-
-    if ($NewRows.Count -gt 0) {
-        $NewRows | Export-Csv -Path $CsvPath -Append -NoTypeInformation -Force
-        Write-Host "Appended $($NewRows.Count) rows." -ForegroundColor Green
-    }
-    
-    Start-Sleep -Seconds 2
-
-    # --- PART 2: DASHBOARD GENERATION ---
-    # if you only want the .csv, you can omit this next part
-    Write-Host "--- STEP 2: Updating Dashboard ---" -ForegroundColor Cyan
-
-    # making sure we have the dependencies, some env doesn't allow cdn downloads, so save locally
-    $ChartJsPath   = Join-Path $LogDir "chart.min.js"
-    $AdapterJsPath = Join-Path $LogDir "chartjs-adapter-date-fns.bundle.min.js"
-    try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        if (-not (Test-Path $ChartJsPath)) { Invoke-WebRequest "https://cdn.jsdelivr.net/npm/chart.js" -OutFile $ChartJsPath }
-        if (-not (Test-Path $AdapterJsPath)) { Invoke-WebRequest "https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns/dist/chartjs-adapter-date-fns.bundle.min.js" -OutFile $AdapterJsPath }
-    } catch {}
-
-    $CutoffDate = (Get-Date).AddDays(-$DaysHistory)
-    $RawData = Import-Csv $CsvPath | Where-Object { try { [DateTime]$_.Timestamp -ge $CutoffDate } catch { $false } }
-
-    if ($RawData.Count -gt 0) {
-        $ChartData = $RawData | Select-Object *, @{Name='RoundTime'; Expression={([DateTime]$_.Timestamp).ToString("yyyy-MM-ddTHH:mm:00")}} | 
-            Group-Object RoundTime | ForEach-Object {
-                $Avg = ($_.Group | Measure-Object -Property Temperature_C -Average).Average
-                [PSCustomObject]@{ x = $_.Name; y = [Math]::Round($Avg, 1) }
-            } | Sort-Object x
-
-        $LastEntry   = $ChartData | Select-Object -Last 1
-        $CurrentTemp = $LastEntry.y
-        $LastUpdate  = $LastEntry.x -replace 'T', ' '
-        $JsonData    = $ChartData | ConvertTo-Json -Depth 3 -Compress
-
-        # Stats Calculations
-        $YStart = (Get-Date).Date.AddDays(-1); $YEnd = (Get-Date).Date
-        $YRows = $RawData | Where-Object { $t = [DateTime]$_.Timestamp; $t -ge $YStart -and $t -lt $YEnd }
-        if ($YRows.Count -gt 0) { $YestAvg = [Math]::Round(($YRows | Measure-Object -Property Temperature_C -Average).Average, 1) } 
-        else { $YestAvg = "N/A" }
         
-        # 24H High/Low Logic
-        $H24Start = (Get-Date).AddHours(-24)
-        $H24Rows = $RawData | Where-Object { [DateTime]$_.Timestamp -ge $H24Start }
-        if ($H24Rows.Count -gt 0) {
-            $H24Stats = $H24Rows | Measure-Object -Property Temperature_C -Maximum -Minimum
-            $H24Max = $H24Stats.Maximum
-            $H24Min = $H24Stats.Minimum
-        } else { $H24Max="-"; $H24Min="-" }
+        $CutoffDate = (Get-Date).AddDays(-$RetentionDays)
+        $ActiveData = $RawImport | Where-Object { $_.Timestamp -ge $CutoffDate }
+        $StaleData  = $RawImport | Where-Object { $_.Timestamp -lt $CutoffDate }
 
-        # Logic: Status Badge
-        if ($CurrentTemp -gt 24) { 
-            $StatusText = "CRITICAL"
-            $StatusColor = "#f43f5e" # Rose
-            $StatColor = "#f43f5e"
-        } elseif ($CurrentTemp -gt 22) {
-            $StatusText = "WARNING"
-            $StatusColor = "#f59e0b" # Amber
-            $StatColor = "#f59e0b"
+        if ($StaleData.Count -gt 0) {
+            Write-Host "  > Found $($StaleData.Count) stale records. Archiving..." -ForegroundColor Yellow
+            if (-not (Test-Path $ArchiveDir)) { New-Item -ItemType Directory -Path $ArchiveDir | Out-Null }
+            $ArchiveFile = Join-Path $ArchiveDir "ilo_archive_$(Get-Date -Format 'yyyyMMdd_HHmm').csv"
+            $StaleData | Export-Csv $ArchiveFile -NoTypeInformation
+            $ActiveData | Export-Csv $CsvPath -NoTypeInformation -Force
+            Write-Host "  > Archived to $ArchiveFile" -ForegroundColor Green
         } else {
-            $StatusText = "NORMAL"
-            $StatusColor = "#10b981" # Emerald
-            $StatColor = "#10b981"
+            Write-Host "  > All data within 365-day retention window." -ForegroundColor Gray
         }
+        $ProcessedData = $ActiveData
+    }
 
-        # HTML BLOCK (sorta PWA but not really, just enough to get a shortcut)
-        $HtmlContent = @"
+    # --- PART 3: ANALYTICS ---
+    $LiveChartData = $ProcessedData | Where-Object { $_.Timestamp -ge (Get-Date).AddDays(-14) } | 
+        Group-Object { $_.Timestamp.ToString("yyyy-MM-ddTHH:mm:00") } | ForEach-Object {
+            $Avg = ($_.Group | Measure-Object -Property Temperature_C -Average).Average
+            [PSCustomObject]@{ x = $_.Name; y = [Math]::Round($Avg, 1) }
+        } | Sort-Object x
+
+    $HistoryData = $ProcessedData | Group-Object { $_.Timestamp.ToString("yyyy-MM-dd") } | ForEach-Object {
+            $Stats = $_.Group | Measure-Object -Property Temperature_C -Average -Maximum -Minimum
+            [PSCustomObject]@{ Date=$_.Name; Avg=[Math]::Round($Stats.Average,1); Max=$Stats.Maximum; Min=$Stats.Minimum }
+        } | Sort-Object Date -Descending
+
+    $LastEntry = $LiveChartData | Select-Object -Last 1
+    $CurrentTemp = if ($LastEntry) { $LastEntry.y } else { 0 }
+    $YestStr = (Get-Date).Date.AddDays(-1).ToString("yyyy-MM-dd")
+    $YestRows = $ProcessedData | Where-Object { $_.Timestamp.ToString("yyyy-MM-dd") -eq $YestStr }
+    $YestAvg = if ($YestRows) { [Math]::Round(($YestRows | Measure-Object -Property Temperature_C -Average).Average, 1) } else { "N/A" }
+
+    $LiveJson = $LiveChartData | ConvertTo-Json -Compress
+    $HistoryChartJson = $HistoryData | Sort-Object Date | Select-Object @{N='x';E={$_.Date}}, @{N='y';E={$_.Avg}} | ConvertTo-Json -Compress
+    $HistoryTableJson = $HistoryData | ConvertTo-Json -Compress
+    $StatusJson = $StatusLogs | ConvertTo-Json -Compress
+
+    if ($CurrentTemp -gt 24) { $Status="CRITICAL"; $SCol="#f43f5e" } elseif ($CurrentTemp -gt 22) { $Status="WARNING"; $SCol="#f59e0b" } else { $Status="NORMAL"; $SCol="#10b981" }
+
+    $HtmlContent = @"
 <!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="UTF-8">
-    <meta http-equiv="X-UA-Compatible" content="IE=edge">
-    
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <meta name="apple-mobile-web-app-capable" content="yes">
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-    <meta name="apple-mobile-web-app-title" content="ServerMon">
-    <meta name="mobile-web-app-capable" content="yes">
-    <meta name="theme-color" content="#0f172a">
-    <meta name="application-name" content="Server Monitor">
+    <meta name="title" content="Server Room Temp">
+    <meta name="description" content="A webpage designed to make life easier by getting the temps and logging them daily">
+    <meta name="keywords" content="server, temps, server room">
+    <meta name="robots" content="noindex, nofollow">
+    <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+    <meta name="language" content="English">
+    <meta name="author" content="">
+    <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>Server Room Temp</title>
-    <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><rect width=%22100%22 height=%22100%22 rx=%2220%22 fill=%22%230f172a%22/><path d=%22M30 30h40v10H30zM30 50h40v10H30zM30 70h40v10H30z%22 fill=%22%2310b981%22/><circle cx=%2260%22 cy=%2235%22 r=%223%22 fill=%22%2310b981%22/><circle cx=%2260%22 cy=%2255%22 r=%223%22 fill=%22%2310b981%22/><circle cx=%2260%22 cy=%2275%22 r=%223%22 fill=%22%2310b981%22/></svg>">
-    <link rel="apple-touch-icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><rect width=%22100%22 height=%22100%22 rx=%2220%22 fill=%22%230f172a%22/><path d=%22M30 30h40v10H30zM30 50h40v10H30zM30 70h40v10H30z%22 fill=%22%2310b981%22/><circle cx=%2260%22 cy=%2235%22 r=%223%22 fill=%22%2310b981%22/><circle cx=%2260%22 cy=%2255%22 r=%223%22 fill=%22%2310b981%22/><circle cx=%2260%22 cy=%2275%22 r=%223%22 fill=%22%2310b981%22/></svg>">
-    
-    <script src="chart.min.js"></script>
-    <script src="chartjs-adapter-date-fns.bundle.min.js"></script>
-
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns/dist/chartjs-adapter-date-fns.bundle.min.js"></script>
     <style>
-        :root {
-            --bg-color: #0f172a; --card-bg: #1e293b; --text-primary: #f8fafc; --text-secondary: #94a3b8;
-            --border-color: #334155; --accent-green: #10b981; --accent-red: #f43f5e; --accent-blue: #3b82f6;
-        }
-        body { background-color: var(--bg-color); color: var(--text-primary); font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; margin: 0; padding: 20px; min-height: 100vh; display: flex; flex-direction: column; }
-        .container { max-width: 1100px; margin: 0 auto; width: 100%; flex: 1; }
-
-        /* HEADER & BADGE */
-        .header-row { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 20px; }
-        .title-block h1 { margin: 0 0 5px 0; font-size: 1.5rem; font-weight: 700; }
-        .title-block span { font-size: 0.875rem; color: var(--text-secondary); }
-        .status-badge { 
-            background-color: ${StatusColor}20; /* 20% opacity */
-            color: $StatusColor;
-            border: 1px solid $StatusColor;
-            padding: 6px 12px; border-radius: 20px;
-            font-size: 0.75rem; font-weight: 700; letter-spacing: 0.05em;
-            display: inline-block;
-        }
-
-        /* GRID */
-        .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 20px; margin-bottom: 25px; }
-        .card { background-color: var(--card-bg); border: 1px solid var(--border-color); border-radius: 12px; padding: 24px; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.1); }
-        
-        .metric-label { font-size: 0.75rem; color: var(--text-secondary); font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; }
-        .metric-value { font-size: 2.25rem; font-weight: 700; margin-top: 8px; line-height: 1; }
-        .sub-metric { font-size: 0.8rem; color: var(--text-secondary); margin-top: 8px; }
-        .sub-metric b { color: var(--text-primary); }
-
-        .chart-container { background-color: var(--card-bg); border: 1px solid var(--border-color); border-radius: 12px; padding: 24px; }
-        .controls { display: flex; gap: 8px; margin-bottom: 20px; flex-wrap: wrap; }
-        button { background: transparent; color: var(--text-secondary); border: 1px solid var(--border-color); padding: 6px 16px; border-radius: 6px; cursor: pointer; font-size: 0.875rem; font-weight: 500; transition: all 0.2s; }
-        button:hover { background: var(--border-color); color: var(--text-primary); }
-        button.active { background: var(--accent-blue); color: white; border-color: var(--accent-blue); }
-        .canvas-wrapper { position: relative; height: 400px; width: 100%; }
-        
-        .footer { text-align: center; color: var(--border-color); font-size: 0.75rem; margin-top: 40px; padding-bottom: 20px; }
-        
-        @media (max-width: 600px) { .header-row { flex-direction: column; gap: 15px; } .canvas-wrapper { height: 300px; } }
+        :root { --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #f8fafc; --sub: #94a3b8; --blue: #3b82f6; --green: #10b981; --red: #f43f5e; }
+        body { background: var(--bg); color: var(--text); font-family: system-ui, sans-serif; margin: 0; padding: 20px; padding-bottom: 95px; }
+        .container { max-width: 1000px; margin: 0 auto; }
+        .tab-content { display: none; } .tab-content.active { display: block; animation: fadeIn 0.4s ease; }
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+        .header { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 25px; }
+        .badge { background: ${SCol}20; color: $SCol; border: 1px solid $SCol; padding: 6px 14px; border-radius: 20px; font-size: 0.75rem; font-weight: 800; text-transform: uppercase; }
+        .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 20px; margin-bottom: 25px; }
+        .card { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 24px; box-shadow: 0 10px 15px -3px rgba(0,0,0,0.3); margin-bottom: 20px; }
+        .m-val { font-size: 2.5rem; font-weight: 800; line-height: 1; } .m-lbl { font-size: 0.75rem; color: var(--sub); font-weight: 600; text-transform: uppercase; margin-bottom: 8px; display: block; }
+        .controls button { background: transparent; border: 1px solid var(--border); color: var(--sub); padding: 8px 16px; border-radius: 10px; cursor: pointer; font-weight: 700; margin-right: 5px; }
+        .controls button.active { background: var(--blue); border-color: var(--blue); color: white; }
+        .nav { position: fixed; bottom: 0; left: 0; right: 0; background: var(--card); border-top: 1px solid var(--border); display: flex; padding: 12px 0; padding-bottom: calc(12px + env(safe-area-inset-bottom)); z-index: 100; box-shadow: 0 -4px 20px rgba(0,0,0,0.4); }
+        .nav-item { flex: 1; text-align: center; color: var(--sub); cursor: pointer; transition: 0.2s; } .nav-item.active { color: var(--blue); }
+        .nav-item svg { width: 22px; height: 22px; margin-bottom: 4px; }
+        .nav-lbl { font-size: 0.65rem; font-weight: 700; text-transform: uppercase; display: block; }
+        .status-row { display: flex; justify-content: space-between; padding: 12px 0; border-bottom: 1px solid var(--border); font-size: 0.85rem; }
+        .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 8px; }
+        .dot-Online { background: var(--green); box-shadow: 0 0 8px var(--green); }
+        .dot-Offline { background: var(--red); box-shadow: 0 0 8px var(--red); }
+        .history-table { width: 100%; border-collapse: collapse; }
+        .history-table td, .history-table th { padding: 14px; border-bottom: 1px solid var(--border); font-size: 0.95rem; }
     </style>
 </head>
 <body>
-
-<main class="container">
-    <div class="header-row">
-        <div class="title-block">
-            <h1>Server Room Temp</h1>
-            <span>Last Update: $LastUpdate</span>
-            <div style="margin-top:8px; font-size:0.8rem; color:var(--text-secondary);" id="timer">Refreshing...</div>
+    <div class="container">
+        <div id="t-live" class="tab-content active">
+            <div class="header"><div><h1>Environment</h1><span style="color:var(--sub); font-size:0.85rem;">Last Poll: $Timestamp</span></div><div class="badge">$Status</div></div>
+            <div class="grid">
+                <div class="card"><div class="m-lbl">Latest Average</div><div class="m-val" style="color:$SCol">$CurrentTemp&deg;</div></div>
+                <div class="card"><div class="m-lbl">Yesterday Average</div><div class="m-val">$YestAvg&deg;</div></div>
+            </div>
+            <div class="card" style="padding:15px;">
+                <div class="controls"><button onclick="ur(24, this)" class="active">24H</button><button onclick="ur(72, this)">3D</button><button onclick="ur(168, this)">7D</button></div>
+                <div style="height:350px;"><canvas id="c-live"></canvas></div>
+            </div>
+            <div class="card"><div class="m-lbl">Node temp</div><div id="status-feed"></div></div>
         </div>
-        <div class="status-badge">$StatusText</div>
+        <div id="t-hist" class="tab-content">
+            <div class="header"><h1>Daily Log</h1></div>
+            <div class="card" style="height:280px; margin-bottom:20px; padding:15px;"><canvas id="c-hist"></canvas></div>
+            <div class="card" style="padding:0; overflow-x:auto;"><table class="history-table" id="h-table"><thead><tr><th>DATE</th><th>AVG</th><th>MAX</th><th>MIN</th></tr></thead><tbody></tbody></table></div>
+            <button style="background:var(--blue); color:white; border:none; padding:16px; border-radius:12px; width:100%; font-weight:800; cursor:pointer;" onclick="dl()">Download Summary CSV</button>
+        </div>
     </div>
-
-    <section class="stats-grid">
-        <div class="card">
-            <div class="metric-label">Latest Temp</div>
-            <div class="metric-value" style="color: $StatColor;">$CurrentTemp&deg;C</div>
-            <div class="sub-metric">24h Range: <b>$H24Min - $H24Max&deg;C</b></div>
+    <nav class="nav">
+        <div class="nav-item active" onclick="go('live', this)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>
+            <span class="nav-lbl">Monitor</span>
         </div>
-        
-        <div class="card">
-            <div class="metric-label">Yesterday Avg</div>
-            <div class="metric-value">$YestAvg&deg;C</div>
-            <div class="sub-metric">Baseline Comparison</div>
+        <div class="nav-item" onclick="go('hist', this)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line></svg>
+            <span class="nav-lbl">History</span>
         </div>
-    </section>
-
-    <section class="chart-container">
-        <nav class="controls">
-            <button onclick="updateTimeRange(24)" class="active">24 Hours</button>
-            <button onclick="updateTimeRange(72)">3 Days</button>
-            <button onclick="updateTimeRange(168)">7 Days</button>
-            <button onclick="resetZoom()">All Data</button>
-        </nav>
-        <div class="canvas-wrapper">
-            <canvas id="tempChart"></canvas>
-        </div>
-    </section>
-    
-    <footer class="footer">
-        Not copyrighted at all &bull; built for me, maybe useful to you
-    </footer>
-</main>
-
-<script>
-    if (typeof Chart === 'undefined') { alert("Chart.js missing."); }
-    let timeLeft = 300; 
-    setInterval(function() { timeLeft--; document.getElementById('timer').innerText = "Refreshing in " + timeLeft + "s"; if (timeLeft <= 0) window.location.reload(); }, 1000);
-
-    const rawData = $JsonData;
-    const ctx = document.getElementById('tempChart').getContext('2d');
-    const gradient = ctx.createLinearGradient(0, 0, 0, 400);
-    gradient.addColorStop(0, 'rgba(59, 130, 246, 0.2)');
-    gradient.addColorStop(1, 'rgba(59, 130, 246, 0)');
-
-    const config = {
-        type: 'line',
-        data: {
-            datasets: [{
-                label: 'Temp (°C)', data: rawData, borderWidth: 2, pointRadius: 0, pointHoverRadius: 6, fill: true, backgroundColor: gradient, tension: 0.3,
-                segment: { borderColor: ctx => (ctx.p0.parsed.y > 22 || ctx.p1.parsed.y > 22) ? '#f43f5e' : '#3b82f6' }
-            }]
-        },
-        options: {
-            responsive: true, maintainAspectRatio: false, interaction: { mode: 'index', intersect: false },
-            scales: {
-                x: { type: 'time', time: { unit: 'hour', displayFormats: { hour: 'HH:mm' } }, grid: { color: '#334155', tickLength: 0 }, ticks: { color: '#94a3b8', maxTicksLimit: 8 } },
-                y: { grid: { color: '#334155', borderDash: [4, 4] }, ticks: { color: '#94a3b8' }, suggestedMin: 14, suggestedMax: 24 }
-            },
-            plugins: { legend: { display: false } }
+    </nav>
+    <script>
+        const liveD = $LiveJson; const histD = $HistoryChartJson; const tableD = $HistoryTableJson; const statD = $StatusJson;
+        function go(t, el) {
+            document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+            document.getElementById('t-' + t).classList.add('active');
+            document.querySelectorAll('.nav-item').forEach(i => i.classList.remove('active'));
+            el.classList.add('active');
         }
-    };
-    const myChart = new Chart(ctx, config);
-    function updateTimeRange(h) {
-        const now = new Date(); const cut = new Date(now.getTime() - (h*3600000));
-        myChart.options.scales.x.min = cut.toISOString(); myChart.options.scales.x.max = now.toISOString();
-        myChart.update(); document.querySelectorAll('button').forEach(b => b.classList.remove('active')); event.target.classList.add('active');
-    }
-    function resetZoom() { myChart.options.scales.x.min = undefined; myChart.options.scales.x.max = undefined; myChart.update(); }
-    updateTimeRange(24);
-</script>
+        const ctxL = document.getElementById('c-live').getContext('2d');
+        const lChart = new Chart(ctxL, {
+            type: 'line',
+            data: { datasets: [{ data: liveD, borderColor: '#3b82f6', backgroundColor: 'rgba(59,130,246,0.1)', fill: true, pointRadius: 0, tension: 0.3 }] },
+            options: { responsive: true, maintainAspectRatio: false, scales: { x: { type: 'time', grid: { color: '#334155' }, ticks: { color: '#94a3b8' } }, y: { grid: { color: '#334155' }, ticks: { color: '#94a3b8' } } }, plugins: { legend: { display: false } } }
+        });
+        function ur(h, el) {
+            const cut = new Date(new Date().getTime() - (h*3600000));
+            lChart.options.scales.x.min = cut.toISOString(); lChart.update();
+            document.querySelectorAll('.controls button').forEach(b => b.classList.remove('active')); el.classList.add('active');
+        }
+        ur(24, document.querySelector('.controls button'));
+        new Chart(document.getElementById('c-hist').getContext('2d'), {
+            type: 'bar',
+            data: { datasets: [{ data: histD, backgroundColor: '#10b981', borderRadius: 6 }] },
+            options: { responsive: true, maintainAspectRatio: false, scales: { x: { type: 'time', time: { unit: 'day', displayFormats: { day: 'MMM d' } }, ticks: { color: '#94a3b8' } }, y: { grid: { color: '#334155', borderDash: [5,5] }, ticks: { color: '#94a3b8' }, suggestedMax: 30 } }, plugins: { legend: { display: false } } }
+        });
+        const feed = document.getElementById('status-feed');
+        if(statD) {
+            statD.forEach(function(s) {
+                const row = document.createElement('div'); row.className = 'status-row';
+                const nSpan = document.createElement('span');
+                const dot = document.createElement('span'); dot.className = 'dot dot-' + s.Status;
+                nSpan.appendChild(dot); nSpan.appendChild(document.createTextNode(s.Name));
+                const vSpan = document.createElement('span'); vSpan.style.color = 'var(--sub)'; vSpan.textContent = s.Val;
+                row.appendChild(nSpan); row.appendChild(vSpan); feed.appendChild(row);
+            });
+        }
+        const tb = document.querySelector('#h-table tbody');
+        tableD.forEach(function(r) {
+            const tr = document.createElement('tr');
+            const c1 = document.createElement('td'); c1.textContent = r.Date; tr.appendChild(c1);
+            const c2 = document.createElement('td'); const b = document.createElement('b'); b.textContent = r.Avg + '°'; c2.appendChild(b); tr.appendChild(c2);
+            const c3 = document.createElement('td'); c3.style.color = 'var(--red)'; c3.textContent = r.Max + '°'; tr.appendChild(c3);
+            const c4 = document.createElement('td'); c4.style.color = 'var(--blue)'; c4.textContent = r.Min + '°'; tr.appendChild(c4);
+            tb.appendChild(tr);
+        });
+        function dl() {
+            let csv = 'Date,Avg,Max,Min\n';
+            for (let i = 0; i < tableD.length; i++) { csv += tableD[i].Date + ',' + tableD[i].Avg + ',' + tableD[i].Max + ',' + tableD[i].Min + '\n'; }
+            const blob = new Blob([csv], { type: 'text/csv' });
+            const url = window.URL.createObjectURL(blob);
+            const a = document.createElement('a'); a.setAttribute('href', url); a.setAttribute('download', 'summary.csv'); a.click();
+        }
+        setTimeout(function(){ location.reload(); }, 300000);
+    </script>
 </body>
 </html>
 "@
-        $HtmlContent | Out-File -FilePath $HtmlPath -Encoding UTF8
-        Write-Host "Dashboard Updated: $HtmlPath" -ForegroundColor Green
-    }
+
+    $HtmlContent | Out-File -FilePath $HtmlPath -Encoding UTF8
+    Write-Host "[SUCCESS] Dashboard v30-Archive-Icons Published." -ForegroundColor Cyan
 } finally {
     if ($mutex) { $mutex.ReleaseMutex(); $mutex.Dispose() }
 }
